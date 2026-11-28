@@ -339,7 +339,15 @@ else
 fi
 
 if [ ! -f "${OPENCLAW_CONFIG_PATH}" ]; then
-  openclaw setup --workspace "${WORKSPACE_DIR}"
+  setup_help="$(openclaw setup --help 2>&1 || true)"
+  case "${setup_help}" in
+    *--baseline*)
+      openclaw setup --baseline --workspace "${WORKSPACE_DIR}"
+      ;;
+    *)
+      openclaw setup --workspace "${WORKSPACE_DIR}"
+      ;;
+  esac
 else
   log "config exists; skipping openclaw setup"
 fi

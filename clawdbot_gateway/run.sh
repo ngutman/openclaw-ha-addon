@@ -19,7 +19,11 @@ if [ -x /migrate.sh ]; then
   /migrate.sh
 fi
 
-mkdir -p "${BASE_DIR}" "${STATE_DIR}" "${WORKSPACE_DIR}" "${SSH_AUTH_DIR}" "${PNPM_HOME}"
+mkdir -p "${BASE_DIR}"
+if [ -d /root/workspace ] && [ ! -d "${WORKSPACE_DIR}" ]; then
+  mv /root/workspace "${WORKSPACE_DIR}"
+fi
+mkdir -p "${STATE_DIR}" "${WORKSPACE_DIR}" "${SSH_AUTH_DIR}" "${PNPM_HOME}"
 
 # Create persistent directories
 mkdir -p "${BASE_DIR}/.config/gh" "${BASE_DIR}/.local" "${BASE_DIR}/.cache" "${BASE_DIR}/.npm" "${BASE_DIR}/bin"
@@ -40,10 +44,6 @@ for dir in .ssh .config .local .cache .npm; do
   fi
 done
 log "persistent home symlinks configured"
-
-if [ -d /root/workspace ] && [ ! -d "${WORKSPACE_DIR}" ]; then
-  mv /root/workspace "${WORKSPACE_DIR}"
-fi
 
 export HOME="${BASE_DIR}"
 export PNPM_HOME="${PNPM_HOME}"
@@ -118,20 +118,31 @@ if [ -n "${SSH_KEYS}" ] && [ "${SSH_KEYS}" != "null" ]; then
   printf "%s\n" "${SSH_KEYS}" > "${SSH_AUTH_DIR}/authorized_keys"
   chmod 600 "${SSH_AUTH_DIR}/authorized_keys"
 
-  mkdir -p /var/run/sshd
+  SSH_HOST_KEYS_DIR="${STATE_DIR}/ssh_host_keys"
+  mkdir -p "${SSH_HOST_KEYS_DIR}" /var/run/sshd
+  chmod 700 "${SSH_HOST_KEYS_DIR}"
+  for key_type in rsa ecdsa ed25519; do
+    key_file="${SSH_HOST_KEYS_DIR}/ssh_host_${key_type}_key"
+    if [ ! -f "${key_file}" ]; then
+      ssh-keygen -q -t "${key_type}" -N "" -f "${key_file}"
+    fi
+  done
+
   cat > /etc/ssh/sshd_config <<EOF_SSH
 Port ${SSH_PORT}
 Protocol 2
+HostKey ${SSH_HOST_KEYS_DIR}/ssh_host_rsa_key
+HostKey ${SSH_HOST_KEYS_DIR}/ssh_host_ecdsa_key
+HostKey ${SSH_HOST_KEYS_DIR}/ssh_host_ed25519_key
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 PubkeyAuthentication yes
 AuthorizedKeysFile ${SSH_AUTH_DIR}/authorized_keys
-ChallengeResponseAuthentication no
+KbdInteractiveAuthentication no
 ClientAliveInterval 30
 ClientAliveCountMax 3
 EOF_SSH
 
-  ssh-keygen -A
   /usr/sbin/sshd -e -f /etc/ssh/sshd_config
   log "sshd listening on ${SSH_PORT}"
 else
@@ -195,6 +206,36 @@ ensure_gateway_auth_token() {
   fi
 }
 
+strip_url_credentials() {
+  printf '%s' "$1" | sed -E 's#^(https?://)[^/@]+@#\1#'
+}
+
+run_git_with_token() {
+  local token="$1"
+  shift
+  if [ -n "${token}" ] && [ "${token}" != "null" ]; then
+    local askpass_dir askpass_script status
+    askpass_dir="$(mktemp -d)"
+    chmod 700 "${askpass_dir}"
+    askpass_script="${askpass_dir}/askpass.sh"
+    cat > "${askpass_script}" <<'EOF_ASKPASS'
+#!/usr/bin/env bash
+case "${1:-}" in
+  *Username*|*username*) printf '%s\n' "x-access-token" ;;
+  *) printf '%s\n' "${OPENCLAW_GIT_TOKEN:-}" ;;
+esac
+EOF_ASKPASS
+    chmod 700 "${askpass_script}"
+    status=0
+    OPENCLAW_GIT_TOKEN="${token}" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${askpass_script}" \
+      git -c credential.helper= "$@" || status=$?
+    rm -rf "${askpass_dir}"
+    return "${status}"
+  else
+    GIT_TERMINAL_PROMPT=0 git "$@"
+  fi
+}
+
 if [ "${INSTALL_MODE}" = "source" ]; then
   needs_build="true"
 
@@ -203,8 +244,11 @@ if [ "${INSTALL_MODE}" = "source" ]; then
     exit 1
   fi
 
+  LOG_REPO_URL="$(strip_url_credentials "${REPO_URL}")"
   if [ -n "${TOKEN_OPT}" ] && [ "${TOKEN_OPT}" != "null" ]; then
-    REPO_URL="https://${TOKEN_OPT}@${REPO_URL#https://}"
+    GIT_REPO_URL="${LOG_REPO_URL}"
+  else
+    GIT_REPO_URL="${REPO_URL}"
   fi
 
   if [ -n "${BRANCH}" ]; then
@@ -212,22 +256,25 @@ if [ "${INSTALL_MODE}" = "source" ]; then
   fi
 
   if [ ! -d "${REPO_DIR}/.git" ]; then
-    log "cloning repo ${REPO_URL} -> ${REPO_DIR}"
+    log "cloning repo ${LOG_REPO_URL} -> ${REPO_DIR}"
     rm -rf "${REPO_DIR}"
     if [ -n "${BRANCH}" ]; then
-      git clone --branch "${BRANCH}" "${REPO_URL}" "${REPO_DIR}"
+      run_git_with_token "${TOKEN_OPT}" clone --branch "${BRANCH}" "${GIT_REPO_URL}" "${REPO_DIR}"
     else
-      git clone "${REPO_URL}" "${REPO_DIR}"
+      run_git_with_token "${TOKEN_OPT}" clone "${GIT_REPO_URL}" "${REPO_DIR}"
     fi
   else
     log "updating repo in ${REPO_DIR}"
-    git -C "${REPO_DIR}" remote set-url origin "${REPO_URL}"
-    git -C "${REPO_DIR}" fetch --prune
+    git -C "${REPO_DIR}" remote set-url origin "${GIT_REPO_URL}"
+    run_git_with_token "${TOKEN_OPT}" -C "${REPO_DIR}" fetch --prune
     current_head="$(git -C "${REPO_DIR}" rev-parse HEAD)"
     if [ -n "${BRANCH}" ]; then
       target_branch="${BRANCH}"
     else
-      target_branch="$(git -C "${REPO_DIR}" remote show origin | sed -n '/HEAD branch/s/.*: //p')"
+      target_branch="$(git -C "${REPO_DIR}" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)"
+      if [ -z "${target_branch}" ]; then
+        target_branch="$(run_git_with_token "${TOKEN_OPT}" -C "${REPO_DIR}" remote show origin | sed -n '/HEAD branch/s/.*: //p')"
+      fi
     fi
     if [ -z "${target_branch}" ]; then
       log "failed to determine default branch"
@@ -238,7 +285,7 @@ if [ "${INSTALL_MODE}" = "source" ]; then
     if [ "${current_head}" = "${target_head}" ]; then
       needs_build="false"
     fi
-    git -C "${REPO_DIR}" checkout "${target_branch}"
+    git -C "${REPO_DIR}" checkout -B "${target_branch}" "${target_ref}"
     git -C "${REPO_DIR}" reset --hard "${target_ref}"
     git -C "${REPO_DIR}" clean -fd
   fi

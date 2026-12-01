@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.19
+- Security: prevent `github_token` plaintext leak in logs and `.git/config` using ephemeral `GIT_ASKPASS` and URL redaction. (#25)
+- SSH: persist SSH host keys under `${STATE_DIR}/ssh_host_keys` across restarts and replace deprecated `ChallengeResponseAuthentication` with `KbdInteractiveAuthentication`. (#25)
+- Runtime: pass `--baseline` to `openclaw setup` when supported for headless first-boot bootstrap, fix remote branch switching via `git checkout -B`, and fix `/root/workspace` migration ordering. (#25)
+- Runtime: set `OPENCLAW_NO_RESPAWN=1` to prevent container restart loops on exit. (#23)
+- Distribution: drop `armv7` from supported architectures (#22) and update `repository.json` branding/URL for OpenClaw (#25).
+
 ## 0.2.18
 - Runtime: add `install_mode` with default `package` to skip git clone/build at startup.
 - Runtime: keep source clone/build as opt-in via `install_mode=source`.
